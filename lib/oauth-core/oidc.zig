@@ -148,6 +148,44 @@ fn audienceHolds(audience: std.json.Value, client_id: []const u8) bool {
     };
 }
 
+pub const IssuerOptions = struct {
+    authorization_path: []const u8 = "/oidc/authorize",
+    token_path: []const u8 = "/oidc/token",
+    jwks_path: []const u8 = "/oidc/jwks",
+    algs: []const jwk.Alg = &.{.EdDSA},
+    scopes: []const []const u8 = &.{ "openid", "email", "profile" },
+};
+
+/// Returns the discovery document for an issuer that signs its own ID tokens.
+/// The issuer is emitted exactly as given, so it must equal the token `iss`.
+/// The caller owns the result.
+pub fn discoveryDocument(gpa: Allocator, issuer: []const u8, options: IssuerOptions) Allocator.Error![]u8 {
+    const base = std.mem.trimEnd(u8, issuer, "/");
+    const authorization = try std.fmt.allocPrint(gpa, "{s}{s}", .{ base, options.authorization_path });
+    defer gpa.free(authorization);
+    const token_endpoint = try std.fmt.allocPrint(gpa, "{s}{s}", .{ base, options.token_path });
+    defer gpa.free(token_endpoint);
+    const jwks_uri = try std.fmt.allocPrint(gpa, "{s}{s}", .{ base, options.jwks_path });
+    defer gpa.free(jwks_uri);
+    const algs = try gpa.alloc([]const u8, options.algs.len);
+    defer gpa.free(algs);
+    for (options.algs, algs) |alg, *name| name.* = @tagName(alg);
+
+    return std.json.Stringify.valueAlloc(gpa, .{
+        .issuer = issuer,
+        .authorization_endpoint = authorization,
+        .token_endpoint = token_endpoint,
+        .jwks_uri = jwks_uri,
+        .response_types_supported = [_][]const u8{"code"},
+        .subject_types_supported = [_][]const u8{"public"},
+        .id_token_signing_alg_values_supported = algs,
+        .scopes_supported = options.scopes,
+        .code_challenge_methods_supported = [_][]const u8{"S256"},
+        .token_endpoint_auth_methods_supported = [_][]const u8{ "client_secret_basic", "none" },
+        .grant_types_supported = [_][]const u8{"authorization_code"},
+    }, .{});
+}
+
 const testing = std.testing;
 
 const fixture_token =
@@ -333,4 +371,27 @@ test "verifyIdToken refuses an algorithm that is not in Expect.algs" {
     var only_es256 = expect;
     only_es256.algs = &.{.ES256};
     try testing.expectError(error.UnsupportedAlgorithm, verifyIdToken(arena.allocator(), fixture_token, fixture_jwks, only_es256));
+}
+
+test "discoveryDocument parses as Metadata with derived endpoints" {
+    const document = try discoveryDocument(testing.allocator, "https://p.example", .{});
+    defer testing.allocator.free(document);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const metadata = try std.json.parseFromSliceLeaky(Metadata, arena.allocator(), document, .{ .ignore_unknown_fields = true });
+    try testing.expectEqualStrings("https://p.example", metadata.issuer);
+    try testing.expectEqualStrings("https://p.example/oidc/jwks", metadata.jwks_uri);
+    try testing.expectEqualStrings("https://p.example/oidc/authorize", metadata.authorization_endpoint);
+    try testing.expectEqualStrings("https://p.example/oidc/token", metadata.token_endpoint);
+    try testing.expectEqualStrings("EdDSA", metadata.id_token_signing_alg_values_supported[0]);
+    try testing.expectEqualStrings("S256", metadata.code_challenge_methods_supported[0]);
+    try testing.expect(std.mem.indexOf(u8, document, "\"subject_types_supported\":[\"public\"]") != null);
+    try testing.expect(std.mem.indexOf(u8, document, "\"token_endpoint_auth_methods_supported\":[\"client_secret_basic\",\"none\"]") != null);
+}
+
+test "discoveryDocument takes algs and trims a trailing slash" {
+    const document = try discoveryDocument(testing.allocator, "https://p.example/", .{ .algs = &.{ .ES256, .EdDSA } });
+    defer testing.allocator.free(document);
+    try testing.expect(std.mem.indexOf(u8, document, "\"jwks_uri\":\"https://p.example/oidc/jwks\"") != null);
+    try testing.expect(std.mem.indexOf(u8, document, "[\"ES256\",\"EdDSA\"]") != null);
 }

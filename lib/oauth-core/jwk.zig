@@ -1,6 +1,8 @@
-//! JWS signature verification with keys from a JWK set (RFC 7515, RFC 7517, RFC 7518).
+//! JWS signature verification with keys from a JWK set, and JWK building for signing keys (RFC 7515, RFC 7517, RFC 7518, RFC 7638).
 
 const std = @import("std");
+
+const jws = @import("jws.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -175,6 +177,90 @@ fn decode(arena: Allocator, text: []const u8, comptime fault: VerifyError) Verif
     const out = try arena.alloc(u8, size);
     decoder.decode(out, text) catch return fault;
     return out;
+}
+
+const b64 = std.base64.url_safe_no_pad.Encoder;
+
+const PublicParts = struct {
+    kty: []const u8,
+    crv: []const u8,
+    x: [43]u8,
+    y: [43]u8,
+    has_y: bool,
+};
+
+fn publicParts(key: jws.SigningKey) PublicParts {
+    var parts: PublicParts = undefined;
+    switch (key) {
+        .ed25519 => |pair| {
+            parts.kty = "OKP";
+            parts.crv = "Ed25519";
+            _ = b64.encode(&parts.x, &pair.public_key.toBytes());
+            parts.has_y = false;
+        },
+        .es256 => |pair| {
+            const sec1 = pair.public_key.toUncompressedSec1();
+            parts.kty = "EC";
+            parts.crv = "P-256";
+            _ = b64.encode(&parts.x, sec1[1..33]);
+            _ = b64.encode(&parts.y, sec1[33..65]);
+            parts.has_y = true;
+        },
+    }
+    return parts;
+}
+
+/// Returns one public JWK object for `key`. The caller owns the result.
+pub fn publicJwk(gpa: Allocator, key: jws.SigningKey, kid: []const u8) Allocator.Error![]u8 {
+    const parts = publicParts(key);
+    const alg = @tagName(key.alg());
+    if (parts.has_y) return std.json.Stringify.valueAlloc(gpa, .{
+        .kty = parts.kty,
+        .crv = parts.crv,
+        .x = &parts.x,
+        .y = &parts.y,
+        .kid = kid,
+        .alg = alg,
+        .use = "sig",
+    }, .{});
+    return std.json.Stringify.valueAlloc(gpa, .{
+        .kty = parts.kty,
+        .crv = parts.crv,
+        .x = &parts.x,
+        .kid = kid,
+        .alg = alg,
+        .use = "sig",
+    }, .{});
+}
+
+/// Returns `{"keys":[...]}` for the public halves of `keys`. The caller owns the result.
+pub fn jwksJson(gpa: Allocator, keys: []const jws.NamedKey) Allocator.Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    out.writer.writeAll("{\"keys\":[") catch return error.OutOfMemory;
+    for (keys, 0..) |named, index| {
+        if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
+        const one = try publicJwk(gpa, named.key, named.kid);
+        defer gpa.free(one);
+        out.writer.writeAll(one) catch return error.OutOfMemory;
+    }
+    out.writer.writeAll("]}") catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+/// Returns the base64url SHA-256 of the canonical public JWK (RFC 7638).
+pub fn thumbprintKid(key: jws.SigningKey) [43]u8 {
+    const parts = publicParts(key);
+    var buffer: [160]u8 = undefined;
+    const canonical = if (parts.has_y)
+        std.fmt.bufPrint(&buffer, "{{\"crv\":\"{s}\",\"kty\":\"{s}\",\"x\":\"{s}\",\"y\":\"{s}\"}}", .{ parts.crv, parts.kty, parts.x, parts.y }) catch unreachable
+    else
+        std.fmt.bufPrint(&buffer, "{{\"crv\":\"{s}\",\"kty\":\"{s}\",\"x\":\"{s}\"}}", .{ parts.crv, parts.kty, parts.x }) catch unreachable;
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(canonical, &digest, .{});
+    var kid: [43]u8 = undefined;
+    _ = b64.encode(&kid, &digest);
+    return kid;
 }
 
 const testing = std.testing;
@@ -356,4 +442,51 @@ fn verifyEs256(gpa: Allocator) !void {
 
 test "verify returns OutOfMemory for each failed allocation" {
     try testing.checkAllAllocationFailures(testing.allocator, verifyEs256, .{});
+}
+
+test "publicJwk gives the Ed25519 JWK that verify reads" {
+    const pair = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7)) catch unreachable;
+    const one = try publicJwk(testing.allocator, .{ .ed25519 = pair }, "k1");
+    defer testing.allocator.free(one);
+    var x: [43]u8 = undefined;
+    _ = b64.encode(&x, &pair.public_key.toBytes());
+    const expected = try std.fmt.allocPrint(testing.allocator, "{{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"{s}\",\"kid\":\"k1\",\"alg\":\"EdDSA\",\"use\":\"sig\"}}", .{x});
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, one);
+}
+
+test "thumbprintKid matches the RFC 8037 Ed25519 example" {
+    // The RFC 8037 appendix A.3 gives this key and its thumbprint.
+    const seed = [_]u8{
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+        0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+    };
+    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    const kid = thumbprintKid(.{ .ed25519 = pair });
+    try testing.expectEqualStrings("kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k", &kid);
+}
+
+test "jwksJson lists each key and tells keys apart by thumbprint" {
+    const ed: jws.SigningKey = .{ .ed25519 = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(1)) catch unreachable };
+    const ec: jws.SigningKey = .{ .es256 = std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair.generateDeterministic(@splat(1)) catch unreachable };
+    try testing.expect(!std.mem.eql(u8, &thumbprintKid(ed), &thumbprintKid(ec)));
+    const set = try jwksJson(testing.allocator, &.{ .{ .kid = "a", .key = ed }, .{ .kid = "b", .key = ec } });
+    defer testing.allocator.free(set);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSliceLeaky(KeySet, arena.allocator(), set, .{});
+    try testing.expectEqual(@as(usize, 2), parsed.keys.len);
+    try testing.expectEqualStrings("OKP", parsed.keys[0].kty);
+    try testing.expectEqualStrings("EC", parsed.keys[1].kty);
+    try testing.expect(parsed.keys[1].y != null);
+}
+
+fn buildJwks(gpa: Allocator) !void {
+    const ec: jws.SigningKey = .{ .es256 = std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair.generateDeterministic(@splat(1)) catch unreachable };
+    const set = try jwksJson(gpa, &.{.{ .kid = "b", .key = ec }});
+    gpa.free(set);
+}
+
+test "jwksJson returns OutOfMemory for each failed allocation" {
+    try testing.checkAllAllocationFailures(testing.allocator, buildJwks, .{});
 }

@@ -39,6 +39,7 @@ pub const parseCallback = callback.parseCallback;
 pub const CallbackError = callback.CallbackError;
 pub const jwk = @import("oauth-core/jwk.zig");
 pub const oidc = @import("oauth-core/oidc.zig");
+pub const jws = @import("oauth-core/jws.zig");
 
 test {
     _ = url;
@@ -54,4 +55,5 @@ test {
     _ = @import("oauth-core/revoke.zig");
     _ = jwk;
     _ = oidc;
+    _ = jws;
 }
