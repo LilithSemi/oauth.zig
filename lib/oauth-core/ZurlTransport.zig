@@ -12,6 +12,15 @@ const SendError = transport_mod.SendError;
 
 io: std.Io,
 max_response_bytes: usize = 1024 * 1024,
+/// Trust sources for TLS. The default trusts the embedded public bundle.
+ca: @FieldType(Options, "ca") = .{},
+connect_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
+/// The slowest acceptable rate in bytes each second.
+low_speed_limit: u64 = 1,
+/// Seconds the rate may stay below `low_speed_limit` before the transfer fails.
+low_speed_time_s: u32 = 300,
+
+const Options = zurl.Transfer.Options;
 
 pub fn init(io: std.Io) ZurlTransport {
     return .{ .io = io };
@@ -34,14 +43,7 @@ fn sendUnchecked(self: *ZurlTransport, gpa: Allocator, request: Request) SendErr
         .bytes = request.body orelse "",
         .content_type = request.content_type,
     };
-    const response = client.perform(request.url, .{
-        .method = request.method,
-        .body = if (request.body != null) memory.source() else null,
-        .headers = request.headers,
-        .redirects = .unfollowed,
-        .accept_encoding = false,
-        .user_agent = "oauth.zig",
-    }, null) catch |err| return mapError(err);
+    const response = client.perform(request.url, self.options(request, &memory), null) catch |err| return mapError(err);
 
     const head = try gpa.dupe(u8, response.final_headers orelse "");
     errdefer gpa.free(head);
@@ -56,6 +58,21 @@ fn sendUnchecked(self: *ZurlTransport, gpa: Allocator, request: Request) SendErr
     if (len > self.max_response_bytes) return error.ResponseTooLarge;
     const body = try gpa.dupe(u8, scratch[0..len]);
     return .{ .status = response.status, .head = head, .body = body };
+}
+
+fn options(self: *const ZurlTransport, request: Request, memory: *zurl.request_body.Memory) Options {
+    return .{
+        .method = request.method,
+        .body = if (request.body != null) memory.source() else null,
+        .headers = request.headers,
+        .redirects = .unfollowed,
+        .accept_encoding = false,
+        .user_agent = "oauth.zig",
+        .ca = self.ca,
+        .connect_timeout = self.connect_timeout,
+        .low_speed_limit = self.low_speed_limit,
+        .low_speed_time_s = self.low_speed_time_s,
+    };
 }
 
 /// Certificate faults keep their own errors, so a caller can tell a missing
@@ -147,4 +164,26 @@ test "the transport interface refuses plain http" {
         .method = .GET,
         .url = "http://127.0.0.1:1/",
     }));
+}
+
+test "options pass the trust and timeout fields to zurl" {
+    var zurl_transport = ZurlTransport.init(testing.io);
+    var memory: zurl.request_body.Memory = .{ .bytes = "", .content_type = null };
+    const defaults = zurl_transport.options(.{ .method = .GET, .url = "https://example.test/" }, &memory);
+    try testing.expectEqual((Options{}).connect_timeout, defaults.connect_timeout);
+    try testing.expectEqual((Options{}).low_speed_limit, defaults.low_speed_limit);
+    try testing.expectEqual((Options{}).low_speed_time_s, defaults.low_speed_time_s);
+    try testing.expectEqual(@as(?[]const u8, null), defaults.ca.ssl_cert_file);
+    try testing.expect(!defaults.ca.ca_native);
+
+    zurl_transport.ca = .{ .ssl_cert_file = "/etc/ca.pem", .ca_native = true };
+    zurl_transport.connect_timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+    zurl_transport.low_speed_limit = 100;
+    zurl_transport.low_speed_time_s = 15;
+    const custom = zurl_transport.options(.{ .method = .GET, .url = "https://example.test/" }, &memory);
+    try testing.expectEqualStrings("/etc/ca.pem", custom.ca.ssl_cert_file.?);
+    try testing.expect(custom.ca.ca_native);
+    try testing.expectEqual(@as(i64, 10_000), custom.connect_timeout.duration.raw.toMilliseconds());
+    try testing.expectEqual(@as(u64, 100), custom.low_speed_limit);
+    try testing.expectEqual(@as(u32, 15), custom.low_speed_time_s);
 }
