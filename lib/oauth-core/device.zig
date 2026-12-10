@@ -1,7 +1,8 @@
 const std = @import("std");
 const token = @import("token.zig");
 const client_mod = @import("client.zig");
-const Param = @import("url.zig").Param;
+const url = @import("url.zig");
+const Param = url.Param;
 const FakeTransport = @import("testing.zig").FakeTransport;
 
 const Allocator = std.mem.Allocator;
@@ -36,7 +37,17 @@ pub fn deviceAuthorize(arena: Allocator, call: Call, scope: []const u8) TokenErr
         },
     };
     if (answer.interval < 1 or answer.expires_in < 1) return error.MalformedResponse;
+    if (!isHttpsAddress(answer.verification_uri)) return error.MalformedResponse;
+    if (answer.verification_uri_complete) |complete| {
+        if (!isHttpsAddress(complete)) return error.MalformedResponse;
+    }
     return answer;
+}
+
+fn isHttpsAddress(text: []const u8) bool {
+    for (text) |byte| if (byte <= 0x20 or byte == 0x7f) return false;
+    url.checkUrl(text) catch return false;
+    return true;
 }
 
 pub const PollResult = union(enum) {
@@ -158,4 +169,16 @@ test "pollDeviceOnce passes other refusals through with their code" {
 test "nextInterval adds five seconds only on slow down" {
     try testing.expectEqual(@as(i64, 5), nextInterval(5, .pending));
     try testing.expectEqual(@as(i64, 10), nextInterval(5, .slow_down));
+}
+
+test "deviceAuthorize refuses a verification address that is not https" {
+    var fake = FakeTransport.init(testing.allocator, &.{
+        .{ .body = "{\"device_code\":\"dc\",\"user_code\":\"U\",\"verification_uri\":\"file:///etc/passwd\",\"expires_in\":900}" },
+        .{ .body = "{\"device_code\":\"dc\",\"user_code\":\"U\",\"verification_uri\":\"https://gh.example/login\",\"verification_uri_complete\":\"javascript:alert(1)\",\"expires_in\":900}" },
+    });
+    defer fake.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.MalformedResponse, deviceAuthorize(arena.allocator(), testCall(&fake, null), ""));
+    try testing.expectError(error.MalformedResponse, deviceAuthorize(arena.allocator(), testCall(&fake, null), ""));
 }
